@@ -1,7 +1,7 @@
 /*
  =========================
    callGPT.js｜AI呼び出し専用
-   gpt-4.1-mini
+   GPT-6 Luna
  =========================
 */
 
@@ -12,7 +12,7 @@ export const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 })
 
-const MODEL = 'gpt-4.1-mini'
+const MODEL = 'gpt-6-luna'
 
 export async function aiChat(messagesOrText, opts = {}) {
   const {
@@ -27,8 +27,9 @@ export async function aiChat(messagesOrText, opts = {}) {
   try {
     const res = await openai.chat.completions.create({
       model: MODEL,
+      reasoning_effort: 'none',
       temperature,
-      max_tokens: maxTokens,
+      max_completion_tokens: maxTokens,
       messages,
     })
 
