@@ -1,128 +1,246 @@
-// lineClient.js
-// LINE Messaging API ラッパ（ESM）
-// - 文字列/オブジェクト/配列 どれでも渡せる
-// - 5件制限に自動対応（分割送信）
-// - 軽いリトライ & ログ強化
-// - Flexメッセージそのまま送信OK
+/* lineClient.js | LINE Messaging API */
 
+import 'dotenv/config'
 import { messagingApi } from '@line/bot-sdk'
 
-const CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN
+const CHANNEL_ACCESS_TOKEN =
+  process.env.LINE_CHANNEL_ACCESS_TOKEN
+
 if (!CHANNEL_ACCESS_TOKEN) {
-  console.warn('[lineClient] LINE_CHANNEL_ACCESS_TOKEN が設定されていません')
+  console.warn(
+    '[lineClient] LINE_CHANNEL_ACCESS_TOKEN が設定されていません'
+  )
 }
 
 export const line = new messagingApi.MessagingApiClient({
   channelAccessToken: CHANNEL_ACCESS_TOKEN,
 })
 
-// ---- 内部ユーティリティ -------------------------------------------------
+const MAX_PER_REQUEST = 5
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
-// テキスト or 既に整形済み message object を許容
-function toTextMsg(m) {
-  return typeof m === 'string' ? { type: 'text', text: m } : m
-}
 function toMessages(payload) {
   if (!payload) return []
-  return Array.isArray(payload) ? payload.map(toTextMsg) : [toTextMsg(payload)]
-}
 
-// LINEの一度に送れる上限
-const MAX_PER_REQUEST = 5
-
-// APIエラー時に少し待って再試行（429/5xx想定）
-async function withRetry(fn, { tries = 2, delayMs = 300 } = {}) {
-  let lastErr
-  for (let i = 0; i < tries; i++) {
-    try {
-      return await fn()
-    } catch (e) {
-      lastErr = e
-      // 429系はヘッダ見れないので固定sleep
-      await new Promise((r) => setTimeout(r, delayMs))
-    }
-  }
-  throw lastErr
-}
-
-// ---- 公開API -------------------------------------------------------------
-
-/**
- * 返信（replyTokenは1回限り）
- * payload: 文字列 / messageオブジェクト / その配列
- */
-export async function safeReply(replyToken, payload) {
-  try {
-    const all = toMessages(payload)
-    if (!replyToken || all.length === 0) return
-
-    // 5件を超える場合は分割（最初のチャンクのみ reply、残りは push に回す想定なら呼び出し側で対応）
-    const chunks = []
-    for (let i = 0; i < all.length; i += MAX_PER_REQUEST) {
-      chunks.push(all.slice(i, i + MAX_PER_REQUEST))
-    }
-
-    await withRetry(() =>
-      line.replyMessage({ replyToken, messages: chunks[0] })
+  return (Array.isArray(payload) ? payload : [payload])
+    .filter(Boolean)
+    .map(m =>
+      typeof m === 'string'
+        ? { type: 'text', text: m }
+        : m
     )
-
-    // 余った分は呼び出し側で push してね（ここではreplyTokenが1回しか使えないため実施しない）
-  } catch (e) {
-    console.error('[LINE reply error]', e?.originalError ?? e)
-  }
 }
 
-/**
- * プッシュ送信（ユーザーID宛 / 複数回OK）
- * payload: 文字列 / messageオブジェクト / その配列
- */
-export async function push(to, payload) {
+function logError(label, e) {
+  console.error(label, {
+    status: e?.statusCode || e?.status,
+    name: e?.name,
+  })
+}
+
+// ===== LINE返信 =====
+
+export async function safeReply(replyToken, payload) {
+  const messages = toMessages(payload)
+
+  if (
+    !replyToken ||
+    !messages.length ||
+    messages.length > MAX_PER_REQUEST
+  ) {
+    return false
+  }
+
   try {
-    const all = toMessages(payload)
-    if (!to || all.length === 0) return
+    await line.replyMessage({
+      replyToken,
+      messages,
+    })
 
-    // 5件上限に合わせて分割
-    for (let i = 0; i < all.length; i += MAX_PER_REQUEST) {
-      const messages = all.slice(i, i + MAX_PER_REQUEST)
-      // 空msgを弾く保険（type未指定など）
-      const valid = messages.filter(Boolean)
-      if (valid.length === 0) continue
+    return true
 
-      // 軽いリトライ
-      await withRetry(() => line.pushMessage({ to, messages: valid }))
-    }
   } catch (e) {
-    console.error('[LINE push error]', e?.originalError ?? e)
+    logError('[LINE reply error]', e)
+    return false
   }
 }
 
-/**
- * 長文を5000字近辺で分割して順次プッシュ
- */
-export async function pushChunks(to, texts = [], delayMs = 120) {
+// ===== プッシュ送信 =====
+
+export async function push(to, payload) {
+  if (!to) return false
+
+  const messages = toMessages(payload)
+
+  try {
+    for (
+      let i = 0;
+      i < messages.length;
+      i += MAX_PER_REQUEST
+    ) {
+      await line.pushMessage({
+        to,
+        messages: messages.slice(i, i + MAX_PER_REQUEST),
+      })
+    }
+
+    return messages.length > 0
+
+  } catch (e) {
+    logError('[LINE push error]', e)
+    return false
+  }
+}
+
+export async function pushChunks(
+  to,
+  texts = [],
+  delayMs = 120
+) {
   for (const t of texts) {
-    await push(to, t)
-    if (delayMs) await new Promise((r) => setTimeout(r, delayMs))
+    if (!await push(to, t)) return false
+
+    if (delayMs) {
+      await new Promise(
+        r => setTimeout(r, delayMs)
+      )
+    }
   }
+
+  return true
 }
 
-/**
- * 画像・音声などのバイナリ取得（ストリーム）
- */
-export function getMessageContent(messageId) {
-  return line.getMessageContent(messageId)
-}
+// ===== Flexメッセージ =====
 
-/**
- * 便利: Flex送信用ヘルパ（altText必須）
- * 例) await pushFlex(userId, buildSomeFlex())
- */
 export async function pushFlex(to, flex) {
-  if (!flex || typeof flex !== 'object') return
-  // 既に {type:'flex', ...} ならそのまま、contentsだけなら包む
-  const msg =
+  if (!flex || typeof flex !== 'object') {
+    return false
+  }
+
+  return push(
+    to,
     flex.type === 'flex'
       ? flex
-      : { type: 'flex', altText: 'メッセージ', contents: flex }
-  return push(to, msg)
+      : {
+          type: 'flex',
+          altText: 'メッセージ',
+          contents: flex,
+        }
+  )
+}
+
+// ===== 画像・音声取得 =====
+
+export async function getMessageContent(messageId) {
+  if (!messageId || !CHANNEL_ACCESS_TOKEN) {
+    throw new Error(
+      'LINE content configuration missing'
+    )
+  }
+
+  const res = await fetch(
+    `https://api-data.line.me/v2/bot/message/${encodeURIComponent(messageId)}/content`,
+    {
+      headers: {
+        Authorization: `Bearer ${CHANNEL_ACCESS_TOKEN}`,
+      },
+      signal: AbortSignal.timeout(12000),
+      redirect: 'error',
+    }
+  )
+
+  if (!res.ok || !res.body) {
+    await res.body?.cancel().catch(() => {})
+
+    throw new Error(
+      `LINE content HTTP ${res.status}`
+    )
+  }
+
+  const { Readable } = await import('node:stream')
+
+  return Readable.fromWeb(res.body)
+}
+
+// ===== 画像形式の判定 =====
+
+function detectMime(b) {
+  if (
+    b.length >= 3 &&
+    b[0] === 0xff &&
+    b[1] === 0xd8 &&
+    b[2] === 0xff
+  ) {
+    return 'image/jpeg'
+  }
+
+  if (
+    b.length >= 8 &&
+    b.subarray(0, 8).equals(
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+    )
+  ) {
+    return 'image/png'
+  }
+
+  if (
+    b.length >= 12 &&
+    b.toString('ascii', 0, 4) === 'RIFF' &&
+    b.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'image/webp'
+  }
+
+  if (
+    b.length >= 6 &&
+    ['GIF87a', 'GIF89a'].includes(
+      b.toString('ascii', 0, 6)
+    )
+  ) {
+    return 'image/gif'
+  }
+
+  return ''
+}
+
+// ===== AI読み取り用画像変換 =====
+// 画像本体はDBやファイルに保存しない
+
+export async function getImageDataUrl(messageId) {
+  const stream = await getMessageContent(messageId)
+
+  const chunks = []
+  let size = 0
+
+  try {
+    for await (const chunk of stream) {
+      const b = Buffer.isBuffer(chunk)
+        ? chunk
+        : Buffer.from(chunk)
+
+      size += b.length
+
+      if (size > MAX_IMAGE_BYTES) {
+        const e = new Error('Image too large')
+        e.code = 'IMAGE_TOO_LARGE'
+        throw e
+      }
+
+      chunks.push(b)
+    }
+
+  } finally {
+    stream.destroy()
+  }
+
+  const bytes = Buffer.concat(chunks)
+  const mime = detectMime(bytes)
+
+  if (!mime) {
+    const e = new Error('Unsupported image')
+    e.code = 'IMAGE_UNSUPPORTED'
+    throw e
+  }
+
+  return `data:${mime};base64,${bytes.toString('base64')}`
 }
